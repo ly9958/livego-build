@@ -1,0 +1,112 @@
+name: Build IPA
+
+# Build-only repository: source lives in the private ly9958/livego repo
+# (formerly ly9958/tangxin-player-ios). The IPA is stored as a workflow
+# Artifact only -- no GitHub Release is created.
+#
+# Required repository secret (Settings > Secrets and variables > Actions):
+#   SOURCE_REPO_TOKEN
+#     A fine-grained personal access token scoped to ly9958/livego only,
+#     with Repository permissions > Contents: Read-only.
+#     (A classic token with the "repo" scope also works, but is broader.)
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: "Branch, tag or commit of the private source repo to build"
+        required: true
+        default: "main"
+        type: string
+
+# Least privilege for this repo's own token; it cannot publish a Release.
+permissions:
+  contents: read
+
+concurrency:
+  group: build-ipa
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build unsigned IPA
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - name: Check SOURCE_REPO_TOKEN secret is configured
+        env:
+          SOURCE_REPO_TOKEN: ${{ secrets.SOURCE_REPO_TOKEN }}
+        run: |
+          if [ -z "$SOURCE_REPO_TOKEN" ]; then
+            echo "::error::Missing repository secret SOURCE_REPO_TOKEN. Add it under Settings > Secrets and variables > Actions: a fine-grained PAT scoped to ly9958/livego with Contents: Read-only."
+            exit 1
+          fi
+
+      - name: Check out private source
+        uses: actions/checkout@v4
+        with:
+          repository: ly9958/livego
+          ref: ${{ inputs.source_ref }}
+          token: ${{ secrets.SOURCE_REPO_TOKEN }}
+          path: src
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: src
+        run: |
+          xcodegen generate
+          xcodebuild -list -project TangxinPlayer.xcodeproj
+
+      - name: Build (unsigned, Release, iphoneos)
+        run: |
+          set -o pipefail
+          xcodebuild build \
+            -project src/TangxinPlayer.xcodeproj \
+            -scheme TangxinPlayer \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+
+      - name: Package IPA
+        run: |
+          set -euo pipefail
+          APP_PATH="$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos/TangxinPlayer.app"
+          if [ ! -d "$APP_PATH" ]; then
+            echo "::error::Built app not found at $APP_PATH"
+            find "$RUNNER_TEMP/DerivedData/Build/Products" -maxdepth 2 -name '*.app' || true
+            exit 1
+          fi
+          VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_PATH/Info.plist")
+          BUILD=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP_PATH/Info.plist")
+          IPA_NAME="TangxinPlayer-${VERSION}-${BUILD}.ipa"
+          mkdir -p "$GITHUB_WORKSPACE/output" "$RUNNER_TEMP/Payload"
+          cp -R "$APP_PATH" "$RUNNER_TEMP/Payload/"
+          (cd "$RUNNER_TEMP" && zip -qry "$GITHUB_WORKSPACE/output/$IPA_NAME" Payload)
+          echo "IPA_NAME=$IPA_NAME" >> "$GITHUB_ENV"
+          {
+            echo "### IPA built"
+            echo ""
+            echo "- File: \`$IPA_NAME\`"
+            echo "- Version: $VERSION ($BUILD)"
+            echo "- Source ref: ${{ inputs.source_ref }}"
+            echo "- SHA-256: \`$(shasum -a 256 "$GITHUB_WORKSPACE/output/$IPA_NAME" | awk '{print $1}')\`"
+            echo ""
+            echo "Download it from this run's Artifacts section. No Release is published."
+          } >> "$GITHUB_STEP_SUMMARY"
+          ls -lh "$GITHUB_WORKSPACE/output"
+
+      - name: Upload IPA as Artifact (no Release)
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.IPA_NAME }}
+          path: output/*.ipa
+          if-no-files-found: error
+          retention-days: 90
